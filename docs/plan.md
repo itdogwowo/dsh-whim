@@ -257,6 +257,7 @@ session 的 cwd ＝ `<ROOT>`（所有念頭共用 → 側欄只長一格）。
 - [x] 瀏覽器半：側欄入口 + `main` 頁面（輸入框、清單、選中內容）
 - [x] 第一次使用時選資料夾；選定的資料夾註冊成**一個** DSH workspace
 - [x] 冒一個念頭：建資料夾 → 建 session（掛在那個 workspace）→ 這一輪留在插件裡串流跑完 → 寫 `log.md` / `findings.md`；按「開啟對話」才切到原生對話
+- [x] 開啟資料夾：用系統檔案管理器打開該念頭的專屬資料夾（走 `remote.session.openWorkspacePath({ path })`，不帶 `action`＝用系統關聯開啟，不需要先切 session）
 - [x] 放下：刪資料夾 + 移出索引（session 保留，只由面板另外封存）
 - [ ] 驗收：連續冒 3 個不相關的念頭 → 三份 context 互不干擾；重開 DSH → 清單還在；主對話沒有被塞進任何東西
 

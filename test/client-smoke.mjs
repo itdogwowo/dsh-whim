@@ -35,13 +35,122 @@ async function check(label, fn) {
 
 /* ------------------------------ 假環境 ------------------------------ */
 
-/** 最小 React 替身：只需要 client.js 真的用到的那四個。 */
-const react = {
-  createElement: (type, props, ...children) => ({ type, props, children }),
-  useEffect: (fn) => fn(),
-  useRef: (initial) => ({ current: initial }),
-  useState: (initial) => [typeof initial === 'function' ? initial() : initial, () => {}],
+/**
+ * 最小 React 替身：client.js 只用到 createElement／useEffect／useRef／useState。
+ *
+ * 這裡做成**可以重繪**的迷你 runtime——不是為了重現 React，是為了真的把主面板
+ * 叫出來、按一下「開啟資料夾」，然後看它有沒有把念頭的專屬資料夾交給檔案管理器。
+ */
+function createReactRuntime() {
+  let hooks = []
+  let cursor = 0
+  let pending = []
+  let dirty = false
+  let component = null
+  let tree = null
+
+  function renderOnce() {
+    cursor = 0
+    return component()
+  }
+
+  const react = {
+    createElement: (type, props, ...children) => ({
+      type,
+      props: props === undefined || props === null ? {} : props,
+      children,
+    }),
+    useEffect: (fn, deps) => {
+      const index = cursor
+      cursor += 1
+      const previous = hooks[index]
+      const changed =
+        previous === undefined ||
+        deps === undefined ||
+        previous.deps === undefined ||
+        deps.length !== previous.deps.length ||
+        deps.some((value, at) => !Object.is(value, previous.deps[at]))
+      if (changed === false) return
+      hooks[index] = { deps }
+      pending.push(fn)
+    },
+    useRef: (initial) => {
+      const index = cursor
+      cursor += 1
+      if (hooks[index] === undefined) hooks[index] = { current: initial }
+      return hooks[index]
+    },
+    useState: (initial) => {
+      const index = cursor
+      cursor += 1
+      if (hooks[index] === undefined) {
+        hooks[index] = { value: typeof initial === 'function' ? initial() : initial }
+      }
+      const slot = hooks[index]
+      return [
+        slot.value,
+        (next) => {
+          const value = typeof next === 'function' ? next(slot.value) : next
+          if (Object.is(value, slot.value) === false) {
+            slot.value = value
+            dirty = true
+          }
+        },
+      ]
+    },
+  }
+
+  async function flush() {
+    for (let round = 0; round < 40; round += 1) {
+      const runs = pending
+      pending = []
+      for (const run of runs) run()
+      // rpc 的 promise 鏈要跑完才會 setState，所以讓 microtask 與一輪 macrotask 排空。
+      await new Promise((resolve) => setTimeout(resolve, 0))
+      if (dirty === false && pending.length === 0) return tree
+      if (dirty === true) {
+        dirty = false
+        tree = renderOnce()
+      }
+    }
+    throw new Error('重繪次數過多，可能在無限循環')
+  }
+
+  return {
+    react,
+    async mount(Component) {
+      hooks = []
+      cursor = 0
+      pending = []
+      dirty = false
+      component = Component
+      tree = renderOnce()
+      return flush()
+    },
+    flush,
+    tree: () => tree,
+  }
 }
+
+/** 走一棵 createElement 樹，攤平成元素清單（children 可能是陣列）。 */
+function flatten(tree) {
+  const nodes = []
+  const stack = [tree]
+  while (stack.length > 0) {
+    const node = stack.pop()
+    if (node === null || node === undefined || typeof node !== 'object') continue
+    if (Array.isArray(node)) {
+      for (const child of node) stack.push(child)
+      continue
+    }
+    nodes.push(node)
+    for (const child of node.children) stack.push(child)
+  }
+  return nodes
+}
+
+const runtime = createReactRuntime()
+const react = runtime.react
 
 /** 最小的 document：styles 那段會 appendChild 一個 style。 */
 const styles = []
@@ -123,6 +232,19 @@ await check('字串表沒有空值', () => {
       assert.ok(value.trim() !== '', `${localeId}.${key} 是空的`)
     }
   }
+})
+
+await check('__whimFolderOf 拼出念頭的專屬資料夾', () => {
+  const folderOf = moduleExports.__whimFolderOf
+  assert.equal(typeof folderOf, 'function', '__whimFolderOf 不是函式')
+
+  assert.equal(folderOf('C:\\root', 'w-20261203-frad'), 'C:\\root\\w-20261203-frad')
+  // root 結尾的重複分隔符要先剝掉；Windows 磁碟機代號的 `/` 一律正規化成 `\`。
+  assert.equal(folderOf('C:/root/', 'w-1'), 'C:\\root\\w-1')
+  assert.equal(folderOf('//server/share/', 'w-1'), '\\\\server\\share\\w-1')
+  assert.equal(folderOf('/home/me/whims/', 'w-1'), '/home/me/whims/w-1')
+  assert.equal(folderOf('/', 'w-1'), '/w-1')
+  assert.equal(folderOf('', 'w-1'), '')
 })
 
 /* 3. apply() 掛座位 ----------------------------------------------------- */
@@ -211,6 +333,172 @@ await check('apply() 注入並註冊了側欄入口與主面板', () => {
 await check('apply() 掛上了樣式 effect', () => {
   assert.ok(styles.length >= 1, '沒有把 style 加進 document.head')
   assert.ok(effects.some((item) => item.label === 'dsh-whim: styles'))
+})
+
+/* 4. 「開啟資料夾」的完整流程 -------------------------------------------- */
+
+await check('「開啟資料夾」：用系統檔案管理器打開這一筆的專屬資料夾，唔切走面板', async () => {
+  const main = registered.find((item) => item.spec.name === 'main')
+  assert.ok(main, '沒有 main 座位')
+
+  const meta = {
+    id: 'w-20261203-frad',
+    question: '測試問題',
+    title: '測試念頭',
+    status: 'answered',
+    sessionId: 'session-abc',
+    rounds: 1,
+    createdAt: '2026-12-03T07:00:00.000Z',
+    updatedAt: '2026-12-03T08:00:00.000Z',
+  }
+  const listValue = {
+    configured: true,
+    workspaceId: 'ws-1',
+    root: 'C:/root',
+    source: 'config',
+    defaultRoot: 'C:/root',
+    defaultHasIndex: false,
+    items: [meta],
+  }
+  const readValue = { meta, findings: '答案', log: '' }
+
+  const previousFetch = globalThis.fetch
+  const originalGet = ctx.get
+  const openedPaths = []
+  let desktop = true
+  const remoteSession = {
+    async canOpenWorkspacePath() {
+      return { ok: true, value: desktop }
+    },
+    async openWorkspacePath(request) {
+      openedPaths.push(String(request?.path ?? ''))
+      return { ok: true, value: { opened: true } }
+    },
+  }
+
+  ctx.get = function (service) {
+    if (service === 'locale') return localeStub
+    if (service === 'slots') return slotsStub
+    if (service === 'remote.session') return remoteSession
+    return undefined
+  }
+  globalThis.fetch = async function (input) {
+    const op = new URL(String(input), 'http://127.0.0.1:54912').searchParams.get('op')
+    const value = op === 'whim.list' ? listValue : readValue
+    return { json: async () => ({ ok: true, value }) }
+  }
+
+  function findFolderButton(tree) {
+    return flatten(tree).find((node) => node.type === 'button' && node.props.title === 'action.folderHint')
+  }
+
+  try {
+    let tree = await runtime.mount(main.component)
+
+    const row = flatten(tree).find(
+      (node) => node.type === 'button' && String(node.props.className ?? '').includes('dsh-whim-row'),
+    )
+    assert.ok(row, '清單裡沒有那一筆')
+    row.props.onClick()
+    tree = await runtime.flush()
+
+    const folderButton = findFolderButton(tree)
+    assert.ok(folderButton, '找不到「開啟資料夾」按鈕')
+    assert.ok(
+      flatten(tree).some((node) => node.type === 'button' && node.props.title === 'action.openHint'),
+      '「開啟對話」被弄掉了',
+    )
+
+    folderButton.props.onClick()
+    tree = await runtime.flush()
+
+    // 這是重點：開資料夾**不需要**先切 session，面板要留住。
+    assert.deepEqual(openedPaths, ['C:\\root\\w-20261203-frad'], '交給檔案管理器的路徑不對')
+    assert.equal(
+      flatten(tree).some((node) => String(node.props?.className ?? '').includes('dsh-whim-alert')),
+      false,
+      '不應該顯示錯誤',
+    )
+
+    // 沒有本機桌面：清楚的錯誤，不假裝成功。
+    desktop = false
+    findFolderButton(tree).props.onClick()
+    tree = await runtime.flush()
+    assert.equal(openedPaths.length, 1, '沒有桌面時不應該硬開')
+    assert.ok(
+      flatten(tree).some((node) => String(node.props?.className ?? '').includes('dsh-whim-alert')),
+      '沒有桌面時應該顯示錯誤',
+    )
+  } finally {
+    globalThis.fetch = previousFetch
+    ctx.get = originalGet
+  }
+})
+
+await check('資料夾已被刪掉的殘骸（missing）不顯示「開啟資料夾」', async () => {
+  const main = registered.find((item) => item.spec.name === 'main')
+  assert.ok(main, '沒有 main 座位')
+
+  const meta = {
+    id: 'w-20261203-zzzz',
+    question: '已刪除',
+    title: '已刪除',
+    status: 'missing',
+    sessionId: '',
+    rounds: 0,
+    createdAt: '2026-12-03T07:00:00.000Z',
+    updatedAt: '2026-12-03T08:00:00.000Z',
+  }
+  const listValue = {
+    configured: true,
+    workspaceId: 'ws-1',
+    root: 'C:/root',
+    source: 'config',
+    defaultRoot: 'C:/root',
+    defaultHasIndex: false,
+    items: [meta],
+  }
+
+  const previousFetch = globalThis.fetch
+  const originalGet = ctx.get
+  const openedPaths = []
+
+  ctx.get = function (service) {
+    if (service === 'locale') return localeStub
+    if (service === 'slots') return slotsStub
+    if (service === 'remote.session') {
+      return {
+        async canOpenWorkspacePath() { return { ok: true, value: true } },
+        async openWorkspacePath(request) { openedPaths.push(request.path); return { ok: true, value: {} } },
+      }
+    }
+    return undefined
+  }
+  globalThis.fetch = async function (input) {
+    const op = new URL(String(input), 'http://127.0.0.1:54912').searchParams.get('op')
+    const value = op === 'whim.list' ? listValue : { meta, findings: '', log: '' }
+    return { json: async () => ({ ok: true, value }) }
+  }
+
+  try {
+    let tree = await runtime.mount(main.component)
+    const row = flatten(tree).find(
+      (node) => node.type === 'button' && String(node.props.className ?? '').includes('dsh-whim-row'),
+    )
+    assert.ok(row, '清單裡沒有那一筆')
+    row.props.onClick()
+    tree = await runtime.flush()
+
+    assert.equal(
+      flatten(tree).some((node) => node.type === 'button' && node.props.title === 'action.folderHint'),
+      false,
+      'missing 的殘骸不應該有「開啟資料夾」',
+    )
+    assert.deepEqual(openedPaths, [])
+  } finally {
+    globalThis.fetch = previousFetch
+    ctx.get = originalGet
+  }
 })
 
 /* ------------------------------- 收尾 ------------------------------- */
